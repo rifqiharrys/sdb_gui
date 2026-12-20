@@ -48,6 +48,7 @@ This SDB project is using python and would not work without packages listed belo
     - [c. Generate depth prediction](#c-generate-depth-prediction)
     - [d. Save depth prediction into file](#d-save-depth-prediction-into-file)
   - [3. Notebook](#3-notebook)
+  - [4. CLI Features](#4-cli-features)
   - [Known Issues](#known-issues)
   - [Help and Support](#help-and-support)
   - [Citation](#citation)
@@ -117,6 +118,12 @@ pixi install -e gui
 ```
 
 #### 4) Using the environment
+
+The simplest way to run SDB GUI source code using the environment is by utilising the `pixi` task feature written in `pixi.toml` file. You can run SDB GUI by running the short command below.
+
+```bash
+pixi run sdb-gui
+```
 
 If you're using `conda`, you can run SDB GUI by activating the environment first and then running `sdb_gui.py` using python in the terminal and deactivate the environment after you're done using the command below.
 
@@ -192,6 +199,14 @@ After depth prediction was generated, you can save it into a Geotiff or XYZ file
 ## 3. Notebook
 
 To have a better understanding about the new SDB processing workflow in SDB GUI project, you could read the [Jupyter Notebook](./docs/) in this repository. There are two notebooks in this repository, which are `sdb-how-to-xarray-workflow.ipynb` and `sdb-module-how-to.ipynb`. Both notebooks contain a simple SDB processing workflow without GUI using Random Forest Regression.  The workflow of the first notebook might be a bit different from the recent SDB GUI, the basic idea is the same and this notebook is a prototype to the recent update (v4) of SDB GUI. The second notebook contain SDB processing using SDB module.
+
+## 4. CLI Features
+
+There are new updates featuring Command Line Interface (CLI) in this SDB GUI project. For now, the CLI are featuring only Median Filter and Point Sampling processes. To see available CLI commands, run the command that utilises `pixi` task feature as shown below.
+
+```bash
+pixi run sdb-cli
+```
 
 ## Known Issues
 
