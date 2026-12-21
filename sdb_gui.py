@@ -1,33 +1,52 @@
-import datetime
 import logging
 import pprint
 import re
 import sys
+import time
 import webbrowser
+from collections.abc import Callable
+from copy import deepcopy
+from datetime import timedelta
+from itertools import pairwise
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-import numpy as np
 import pandas as pd
+from pyogrio.errors import DataSourceError
 from PyQt5.QtCore import QSettings, Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QIcon
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
-                             QDoubleSpinBox, QErrorMessage, QFileDialog,
-                             QGridLayout, QLabel, QMessageBox, QProgressBar,
-                             QPushButton, QScrollArea, QSpinBox, QTableWidget,
-                             QTableWidgetItem, QTextBrowser, QVBoxLayout,
-                             QWidget)
+from PyQt5.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QErrorMessage,
+    QFileDialog,
+    QGridLayout,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
 from rasterio.errors import RasterioIOError
-from pyogrio.errors import DataSourceError
 
 import sdb
 from gui.config_loader import CONSTANTS, DEFAULTS, PROJECT
-from gui.utils import acronym, resource_path, str2bool, to_title
+from gui.utils import TimeMessage, acronym, resource_path, str2bool, to_title
 
 ## CONSTANTS ##
 VERSION = PROJECT['workspace']['version']
 LOG_FILE = f'{PROJECT["workspace"]["name"].replace("-", "_")}.log'
 EVALUATION_TYPES: dict[str, bool] = CONSTANTS['evaluation_types']
+DEPTH_CLASS_MODES: list[str] = CONSTANTS['depth_class_modes']
 READ_FORMATS: dict[str, list] = CONSTANTS['read_formats']
 DEM_FORMATS: list[str] = sorted(CONSTANTS['dem_formats'])
 TRAIN_TEST_SAVE: dict[str, bool] = CONSTANTS['train_test_save']
@@ -45,7 +64,7 @@ class SDBWidget(QWidget):
         Initialize widget and default values
         """
 
-        super(SDBWidget, self).__init__()
+        super().__init__()
 
         self.settings = QSettings('SDB', 'SDB GUI')
         self._assignSettings()
@@ -286,12 +305,12 @@ class SDBWidget(QWidget):
                         f'Missing or invalid settings structure: {e},'
                         ' loading defaults'
                     )
-                    return DEFAULTS
+                    return deepcopy(DEFAULTS)
 
-            return DEFAULTS
-        except Exception as e:
+            return deepcopy(DEFAULTS)
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
             logger.error(f'Error loading settings: {e}')
-            return DEFAULTS
+            return deepcopy(DEFAULTS)
 
 
     def _assignSettings(self) -> None:
@@ -424,10 +443,11 @@ class SDBWidget(QWidget):
 
         if fname[0]:
             selected_path = Path(fname[0])
+            selected_filter = fname[1]  # Get the actual selected filter from dialog
 
             # For save dialogs, ensure the extension matches the selected filter
-            if 'Save' in window_text and file_type in DEM_FORMATS:
-                extension = self._getDEMExtension(file_type)
+            if 'Save' in window_text and selected_filter in DEM_FORMATS:
+                extension = self._getDEMExtension(selected_filter)
                 if selected_path.suffix.lower() != extension.lower():
                     selected_path = selected_path.with_suffix(extension)
 
@@ -876,9 +896,7 @@ class SDBWidget(QWidget):
         ]['parameters']
         
         for param, widget in self.selection_widgets.items():
-            if isinstance(widget, QDoubleSpinBox):
-                selection_params[param] = widget.value()
-            elif isinstance(widget, QSpinBox):
+            if isinstance(widget, (QDoubleSpinBox, QSpinBox)):
                 selection_params[param] = widget.value()
             elif isinstance(widget, QComboBox):
                 selection_params[param] = widget.currentText()
@@ -904,8 +922,7 @@ class SDBWidget(QWidget):
             current_parameters = proc_op_dict['selection'][selection]['parameters']
             self.selection_widgets = {}
 
-            row = 0
-            for param, value in current_parameters.items():
+            for row, (param, value) in enumerate(current_parameters.items()):
                 label = QLabel(to_title(param) + ':')
                 self.dynamicLayout.addWidget(label, row, 1, 1, 2)
 
@@ -917,14 +934,20 @@ class SDBWidget(QWidget):
                     widget.setValue(value)
                     widget.setSuffix('')
                     widget.setAlignment(Qt.AlignRight)
-                elif param == 'random_state':
+                elif param in ('random_state', 'n_splits'):
                     widget = QSpinBox()
-                    widget.setRange(0, 1000)
+                    if param == 'random_state':
+                        widget.setRange(0, 1000)
+                    elif param == 'n_splits':
+                        widget.setRange(1, 100)
                     widget.setValue(value)
                     widget.setAlignment(Qt.AlignRight)
-                elif param in ('split_header', 'group'):
+                elif param in ('depth_class', 'split_header', 'group'):
                     widget = QComboBox()
-                    if param == 'split_header':
+                    if param == 'depth_class':
+                        widget.addItems(DEPTH_CLASS_MODES)
+                        widget.setCurrentText(value)
+                    elif param == 'split_header':
                         object_only = sample_raw.select_dtypes(
                             include=['object', 'string']
                         )
@@ -946,7 +969,6 @@ class SDBWidget(QWidget):
 
                 self.selection_widgets[param] = widget
                 self.dynamicLayout.addWidget(widget, row, 3, 1, 2)
-                row += 1
         except NameError:
             self.trainSelectCB.setCurrentText(
                 DEFAULTS['processing']['current_selection']
@@ -980,7 +1002,7 @@ class SDBWidget(QWidget):
                     f'group widget updated "{selected_header}": {group_list}'
                 )
 
-        except Exception as e:
+        except (KeyError, AttributeError) as e:
             logger.error(f'failed to update groups: {e}')
 
 
@@ -1030,14 +1052,14 @@ class SDBWidget(QWidget):
             )
 
 
-    def _timeCounting(self, time_text: list[datetime.datetime | str]) -> None:
+    def _timeCounting(self, time_message: TimeMessage) -> None:
         """
         Receive time value on every step and its corresponding processing
         text to show in result text browser and increase progress bar.
         """
 
-        time_list.append(time_text[0])
-        self.resultText.append(time_text[1])
+        time_list.append(time_message.timestamp)
+        self.resultText.append(time_message.message)
         self.progressBar.setValue(self.progressBar.value() + 1)
 
         if self.progressBar.value() == self.progressBar.maximum():
@@ -1102,9 +1124,9 @@ class SDBWidget(QWidget):
                 'Depth Limit:\t\tDisabled'
             )
 
-        time_array = np.array(time_list)
-        time_diff = time_array[1:] - time_array[:-1]
-        runtime = np.append(time_diff, time_list[-1] - time_list[0])
+        time_diff = [end - start for start, end in pairwise(time_list)]
+        elapsed_time = time_diff + [time_list[-1] - time_list[0]]
+        runtime = [timedelta(seconds=t) for t in elapsed_time]
 
         global print_result_info
         print_result_info = (
@@ -1179,7 +1201,7 @@ class SDBWidget(QWidget):
                 with open(LOG_FILE, 'r') as src, open(save_path, 'w') as target:
                     target.write(src.read())
                 logger.info(f'log file copied to: {save_path}')
-            except Exception as e:
+            except OSError as e:
                 logger.error(f'failed to copy log file: {e}')
 
 
@@ -1449,16 +1471,16 @@ class SDBWidget(QWidget):
                     f'Median Filter Size:\t{self.medianFilterSB.value()}'
                 )
 
-                daz_filtered.values[0] = sdb.median_filter(
-                    daz_filtered.values[0],
+                daz_filtered.values[...] = sdb.median_filter(
+                    daz_filtered.values,
                     filter_size=self.medianFilterSB.value()
                 )
                 daz_filtered.band_name.values[0] = 'filtered'
             else:
                 print_filter_info = 'Median Filter Size:\tDisabled'
 
-            daz_filtered.values[0] = sdb.out_depth_filter(
-                array=daz_filtered.values[0],
+            daz_filtered.values[...] = sdb.out_depth_filter(
+                array=daz_filtered.values,
                 top_limit=self.saveLimitADSB.value(),
                 bottom_limit=self.saveLimitBDSB.value()
             )
@@ -1469,10 +1491,10 @@ class SDBWidget(QWidget):
             if CONSTANTS['depth_direction'][
                 self.depthDirectionSaveCB.currentText()
             ]:
-                daz_filtered.values[0] *=-1
-                test_df_copy['z'] *=-1
-                test_df_copy['z_validate'] *=-1
-                train_df_copy['z'] *=-1
+                daz_filtered.values[...] *= -1
+                test_df_copy['z'] *= -1
+                test_df_copy['z_validate'] *= -1
+                train_df_copy['z'] *= -1
 
             if not self.savelocList.toPlainText():
                 raise ValueError('empty save location')
@@ -1549,14 +1571,15 @@ class SDBWidget(QWidget):
                 report_save_loc = Path(save_loc).with_name(
                     f'{Path(save_loc).stem}_report.txt'
                 )
-                report = open(report_save_loc, 'w')
 
-                report.write(
-                    print_result_info +
-                    print_dem_info +
-                    print_train_test_info +
-                    print_scatter_plot_info
-                )
+                with open(report_save_loc, 'w') as report:
+                    report.write(
+                        print_result_info +
+                        print_dem_info +
+                        print_train_test_info +
+                        print_scatter_plot_info
+                    )
+
                 logger.info('report has been saved')
                 logger.debug(f'report location: {report_save_loc}')
         except ValueError as e:
@@ -1694,8 +1717,8 @@ class SDBWidget(QWidget):
         self.licenseText = QTextBrowser()
         license_name = licenseCB.currentText()
         license_location = license_dict[license_name]
-        license_file = open(resource_path(license_location), 'r')
-        self.licenseText.setText(license_file.read())
+        with open(resource_path(license_location), 'r') as license_file:
+            self.licenseText.setText(license_file.read())
         grid.addWidget(self.licenseText, 2, 1, 1, 4)
 
         okButton = QPushButton('OK')
@@ -1712,8 +1735,8 @@ class SDBWidget(QWidget):
         Selecting license file location
         """
 
-        license_file = open(resource_path(location), 'r')
-        self.licenseText.setText(license_file.read())
+        with open(resource_path(location), 'r') as license_file:
+            self.licenseText.setText(license_file.read())
 
 
 
@@ -1725,7 +1748,7 @@ class Process(QThread):
     """
 
     thread_signal = pyqtSignal(dict)
-    time_signal = pyqtSignal(list)
+    time_signal = pyqtSignal(TimeMessage)
     warning_with_clear = pyqtSignal(str)
     warning_without_clear = pyqtSignal(str)
 
@@ -1765,18 +1788,25 @@ class Process(QThread):
             return None
 
         logger.debug('preprocess started by clip and/or reproject sample data')
-        time_start = datetime.datetime.now()
-        start_list = [time_start, 'Clipping and Reprojecting...\n']
-        self.time_signal.emit(start_list)
+        self.time_signal.emit(
+            TimeMessage(
+                timestamp=time.perf_counter(),
+                message='Clipping and Reprojecting...\n'
+            )
+        )
+
         clipped_sample = sdb.clip_vector(image_raw, sample_raw)
 
         if not self._is_running:
             return None
 
         logger.debug('filter depth sample input')
-        time_clip = datetime.datetime.now()
-        clip_list = [time_clip, 'Depth Filtering...\n']
-        self.time_signal.emit(clip_list)
+        self.time_signal.emit(
+            TimeMessage(
+                timestamp=time.perf_counter(),
+                message='Depth Filtering...\n'
+            )
+        )
         depth_filtered_sample = sdb.in_depth_filter(
             vector=clipped_sample,
             header=self.depth_label,
@@ -1789,9 +1819,12 @@ class Process(QThread):
         if not self._is_running:
             return None
 
-        time_depth_filter = datetime.datetime.now()
-        depth_filter_list = [time_depth_filter, 'Split Train and Test...\n']
-        self.time_signal.emit(depth_filter_list)
+        self.time_signal.emit(
+            TimeMessage(
+                timestamp=time.perf_counter(),
+                message='Split Train and Test...\n'
+            )
+        )
         logger.info(f'split depth sample by {self.train_select}: {self.selection}')
         logger.debug(f'splitting type: {self.train_select}: {self.selection}')
         f_train, f_test, z_train, z_test = sdb.split_data(
@@ -1829,9 +1862,12 @@ class Process(QThread):
         if results is None or not self._is_running:
             return None
 
-        time_split = datetime.datetime.now()
-        split_list = [time_split, 'Modeling...\n']
-        self.time_signal.emit(split_list)
+        self.time_signal.emit(
+            TimeMessage(
+                timestamp=time.perf_counter(),
+                message='Modeling...\n'
+            )
+        )
 
         model_parameters = option_pool['method'][method]['model_parameters']
         logger.info(f'model parameters: {model_parameters}')
@@ -1887,12 +1923,15 @@ class Process(QThread):
             results = self.predict(method=self.method)
 
             if results is None or not self._is_running:
-                return None
+                return
             logger.debug('run started')
 
-            time_model = datetime.datetime.now()
-            model_list = [time_model, 'Evaluating...\n']
-            self.time_signal.emit(model_list)
+            self.time_signal.emit(
+                TimeMessage(
+                    timestamp=time.perf_counter(),
+                    message='Evaluating...\n'
+                )
+            )
 
             logger.debug('reshape prediction array to raster shape')
             az_predict = sdb.reshape_prediction(
@@ -1927,9 +1966,12 @@ class Process(QThread):
             )
             logger.info(f'RMSE: {rmse}, MAE: {mae}, R2: {r2}')
 
-            time_test = datetime.datetime.now()
-            test_list = [time_test, 'Done.']
-            self.time_signal.emit(test_list)
+            self.time_signal.emit(
+                TimeMessage(
+                    timestamp=time.perf_counter(),
+                    message='Done.'
+                )
+            )
 
             train_df = results['f_train'].copy()
             train_df['z'] = results['z_train'].copy()
@@ -1963,7 +2005,7 @@ class Process(QThread):
             )
         except ValueError as e:
             self.warning_with_clear.emit(
-                f'{str(e)}'
+                f'{e!s}'
             )
 
 

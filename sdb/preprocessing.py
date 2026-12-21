@@ -6,10 +6,12 @@ import pandas as pd
 import xarray as xr
 from sklearn.model_selection import train_test_split
 
-from .utils import point_sampling
+from .utils import clip_vector, point_sampling
 
 TRAIN_SIZE = 0.5
 RANDOM_STATE = 42
+N_SPLITS = 4
+DEPTH_CLASS = 'amount'  # or 'interval'
 
 
 class SplitData(NamedTuple):
@@ -69,78 +71,6 @@ def unravel(raster: xr.DataArray) -> pd.DataFrame:
     )
 
     return bands_df
-
-
-def reproject_vector(
-        raster: xr.DataArray,
-        vector: gpd.GeoDataFrame
-) -> gpd.GeoDataFrame:
-    """
-    Reproject vector data if it has different CRS with raster data.
-
-    Parameters
-    ----------
-    raster : xr.DataArray
-        Raster data.
-    vector : gpd.GeoDataFrame
-        Vector data location containing point depth samples.
-
-    Returns
-    -------
-    gpd.GeoDataFrame
-        Reprojected vector data.
-    """
-
-    if raster.rio.crs is None:
-        raise ValueError('Raster CRS is not defined.')
-    if vector.crs is None:
-        raise ValueError('Vector CRS is not defined.')
-
-    # Retrieve CRS information from image and sample and change it to uppercase
-    raster_crs = str(raster.rio.crs).upper()
-    vector_crs = str(vector.crs).upper()
-
-    # Check if CRS is the same and reproject sample if not
-    if raster_crs != vector_crs:
-        new_vector = vector.to_crs(crs=raster_crs)
-    else:
-        new_vector = vector.copy()
-
-    return new_vector
-
-
-def clip_vector(
-        raster: xr.DataArray, 
-        vector: gpd.GeoDataFrame
-) -> gpd.GeoDataFrame:
-    """
-    Clip vector that is located outside raster boundary.
-
-    Parameters
-    ----------
-    raster : xr.DataArray
-        Raster data.
-    vector : gpd.GeoDataFrame
-        Vector data location containing point depth samples.
-
-    Returns
-    -------
-    gpd.GeoDataFrame
-        Clipped vector data.
-    """
-
-    # Check if vector has the same CRS as raster
-    new_vector = reproject_vector(
-        raster=raster,
-        vector=vector
-    )
-
-    # Insert xarray image boundary coordinates to variables
-    left, bottom, right, top = raster.rio.bounds()
-    # Exclude out of boundary points
-    new_vector = new_vector.cx[left:right, bottom:top]
-
-    return new_vector
 
 
 def in_depth_filter(
@@ -262,6 +192,117 @@ def features_label(
     return df
 
 
+def combine_splits(splits: list[SplitData]) -> SplitData:
+    """
+    Combine multiple SplitData objects.
+
+    Parameters
+    ----------
+    splits : list[SplitData]
+        A list of SplitData objects to combine.
+
+    Returns
+    -------
+    SplitData
+        A combined SplitData object.
+    """
+
+    return SplitData(
+        features_train=pd.concat(
+            [split.features_train for split in splits],
+            ignore_index=True
+        ),
+        features_test=pd.concat(
+            [split.features_test for split in splits],
+            ignore_index=True
+        ),
+        z_train=pd.concat(
+            [split.z_train for split in splits],
+            ignore_index=True
+        ),
+        z_test=pd.concat(
+            [split.z_test for split in splits],
+            ignore_index=True
+        )
+    )
+
+
+def depth_split(
+    raster: xr.DataArray,
+    vector: gpd.GeoDataFrame,
+    depth_header: str,
+    n_splits: int = N_SPLITS,
+    depth_class: str = DEPTH_CLASS
+) -> list[gpd.GeoDataFrame]:
+    """
+    Split depth data into n datasets with approximately
+    equal numbers of observations or equal depth ranges
+    inside a raster extent.
+
+    Parameters
+    ----------
+    raster : xr.DataArray
+        DataArray from rioxarray.
+    vector : gpd.GeoDataFrame
+        Vector data of depth points in GeoDataFrame type.
+    depth_header : str
+        Header name of depth data.
+    n_splits : int, optional
+        Number of splits, by default equal to N_SPLITS.
+    depth_class : str, optional
+        How to classify depth values either by 'amount' or by 'interval'.
+        Default is DEPTH_CLASS.
+
+    Returns
+    -------
+    list[gpd.GeoDataFrame]
+        A list of GeoDataFrames containing the split depth data.
+    """
+
+    max_splits = len(vector) // 100
+    depth_class = depth_class.lower()
+
+    # raise error if n_splits is less than 1 or greater than max_splits
+    if n_splits < 1 or n_splits > max_splits:
+        raise ValueError(
+            f'Invalid n_splits: {n_splits}. '
+            f'n_splits must be between 1 and {max_splits} (1/100 of the data).'
+        )
+
+    clipped_vector = clip_vector(raster, vector).reset_index(drop=True)
+
+    if 'amount' in depth_class:
+        clipped_vector['_split'] = pd.qcut(
+            clipped_vector[depth_header],
+            q=n_splits,
+            labels=False,
+            duplicates="drop",
+        )
+    elif 'interval' in depth_class:
+        clipped_vector['_split'] = pd.cut(
+            clipped_vector[depth_header],
+            bins=n_splits,
+            labels=False,
+            include_lowest=True,
+        )
+    else:
+        raise ValueError("depth_class must have 'amount' or 'interval'")
+
+    split_vectors: list[gpd.GeoDataFrame] = []
+
+    for _, group in clipped_vector.groupby('_split', sort=True):
+        split_vector = group.drop(columns='_split').reset_index(drop=True)
+        split_vectors.append(
+            gpd.GeoDataFrame(
+                split_vector,
+                geometry=clipped_vector.geometry.name,
+                crs=clipped_vector.crs,
+            )
+        )
+
+    return split_vectors
+
+
 def split_random(
         raster: xr.DataArray,
         vector: gpd.GeoDataFrame,
@@ -376,6 +417,8 @@ def split_data(
         split_type: str = 'random',
         train_size: float = TRAIN_SIZE,
         random_state: int = RANDOM_STATE,
+        n_splits: int = N_SPLITS,
+        depth_class: str = DEPTH_CLASS,
         split_header: str | None = None,
         group: str | None = None,
 ) -> SplitData:
@@ -397,6 +440,11 @@ def split_data(
         Train data size for random split, by default equal to TRAIN_SIZE.
     random_state : int, optional
         Random state for random split, by default equal to RANDOM_STATE.
+    n_splits : int, optional
+        Number of splits, by default equal to N_SPLITS.
+    depth_class : str, optional
+        How to classify depth values either by 'amount' or by 'interval'.
+        Default is DEPTH_CLASS.
     split_header : str, optional
         Header name of data that separates train and test data for
         attribute-based split, by default None.
@@ -438,12 +486,21 @@ def split_data(
             group=group
         )
     elif split_type == 'random':
-        return split_random(
+        depth_splits = depth_split(
             raster=raster,
             vector=vector,
             depth_header=depth_header,
-            train_size=train_size,
-            random_state=random_state
+            n_splits=n_splits,
+            depth_class=depth_class
         )
+        return combine_splits([
+            split_random(
+                raster=raster,
+                vector=depth_split,
+                depth_header=depth_header,
+                train_size=train_size,
+                random_state=random_state
+            ) for depth_split in depth_splits
+        ])
     else:
         raise ValueError(f'Unknown split_type: {split_type}')
