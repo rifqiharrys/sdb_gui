@@ -208,6 +208,8 @@ There are new updates featuring Command Line Interface (CLI) in this SDB GUI pro
 pixi run sdb-cli
 ```
 
+Checkout the [CLI notebook](./docs/notebook/cli.ipynb) for command information.
+
 ## Known Issues
 
 Some issues that might occur based on user reports and personal testing are:
