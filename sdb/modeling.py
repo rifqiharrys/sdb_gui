@@ -7,6 +7,8 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression
 from sklearn.neighbors import KNeighborsRegressor
 
+from .utils import progress_spinner
+
 
 class PredictionResult(NamedTuple):
     """
@@ -91,7 +93,10 @@ def prediction(
             f'Allowed: {set.union(*model_alias_dict.values())}'
         )
 
-    with parallel_backend(backend=backend, n_jobs=n_jobs):
+    with progress_spinner(
+        description=f'Predicting using {regressor.__class__.__name__}...',
+        style='bold green'
+    ), parallel_backend(backend=backend, n_jobs=n_jobs):
         regressor.fit(features_train, label_train)
         z_predict = regressor.predict(unraveled_band)
 
